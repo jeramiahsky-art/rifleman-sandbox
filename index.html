@@ -1,0 +1,738 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Rifleman vs Avatar Sandbox</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0c1018;
+      color: #e6eef8;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      overflow: hidden;
+      touch-action: none;
+    }
+    #hud {
+      position: fixed; top: 8px; left: 8px; right: 8px;
+      display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+      z-index: 10; pointer-events: none;
+    }
+    .pill {
+      background: rgba(12, 18, 28, 0.86);
+      border: 1px solid rgba(110, 210, 255, 0.28);
+      border-radius: 6px; padding: 4px 8px; font-size: 12px;
+      pointer-events: auto; user-select: none;
+    }
+    button.pill { cursor: pointer; color: #dff6ff; }
+    button.pill:active { transform: scale(0.97); }
+    button.active { border-color: #38e8ff; box-shadow: 0 0 8px rgba(56, 232, 255, 0.35); }
+    #banner {
+      position: fixed; left: 50%; top: 54px; transform: translateX(-50%);
+      background: rgba(20, 12, 18, 0.92); border: 1px solid #ff5c7a;
+      color: #ffd6de; padding: 6px 14px; border-radius: 999px;
+      font-size: 13px; display: none; z-index: 12; align-items: center; gap: 10px;
+    }
+    #banner button {
+      background: #ff476b; color: #fff; border: none; border-radius: 999px;
+      padding: 3px 10px; font-weight: 700; cursor: pointer;
+    }
+    #wrap { position: fixed; inset: 0; }
+    canvas { width: 100%; height: 100%; display: block; }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div class="pill" id="hpPill">❤️ 300/300</div>
+    <div class="pill" id="hitsPill">Hits: 0</div>
+    <div class="pill" id="comboPill">Combo: 0</div>
+    <div class="pill" id="aimPill">AIM: torso</div>
+    <button class="pill active" data-skill="1">[1] Knives</button>
+    <button class="pill" data-skill="2">[2] Charge</button>
+    <button class="pill" data-skill="3">[3] Sticky</button>
+    <button class="pill" data-skill="4">[4] Katana</button>
+    <button class="pill" id="clearBlood">Clear Blood</button>
+    <button class="pill" id="soundBtn">Sound: ON</button>
+    <button class="pill" id="retryBtn">Retry</button>
+  </div>
+  <div id="banner">
+    <span>SPLAT DEAD</span>
+    <button id="bannerRetry">Retry</button>
+  </div>
+  <div id="wrap"><canvas id="game"></canvas></div>
+
+  <script>
+    (() => {
+      const canvas = document.getElementById('game');
+      const ctx = canvas.getContext('2d');
+      const decalCanvas = document.createElement('canvas');
+      const decalCtx = decalCanvas.getContext('2d');
+
+      const hpPill = document.getElementById('hpPill');
+      const hitsPill = document.getElementById('hitsPill');
+      const comboPill = document.getElementById('comboPill');
+      const aimPill = document.getElementById('aimPill');
+      const banner = document.getElementById('banner');
+      const soundBtn = document.getElementById('soundBtn');
+
+      let width = 960, height = 540, dpr = 1;
+      let soundOn = true;
+      let audioCtx = null;
+
+      try {
+        const savedSound = localStorage.getItem('rv_sound');
+        if (savedSound !== null) soundOn = savedSound === '1';
+      } catch (_) {}
+      soundBtn.textContent = `Sound: ${soundOn ? 'ON' : 'OFF'}`;
+
+      function playTone(freq, dur = 0.06, type = 'triangle', gainVal = 0.05) {
+        if (!soundOn) return;
+        try {
+          audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+          if (audioCtx.state === 'suspended') audioCtx.resume();
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = type;
+          osc.frequency.value = freq;
+          gain.gain.setValueAtTime(gainVal, audioCtx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          osc.start();
+          osc.stop(audioCtx.currentTime + dur);
+        } catch (_) {}
+      }
+
+      const state = {
+        skill: 1,
+        hp: 300, maxHp: 300,
+        hits: 0, combo: 0, comboTimer: 0,
+        pointer: { x: 640, y: 260, down: false },
+        focusedPart: 'torso',
+        target: {
+          x: 680, y: 0, vx: 0, tilt: 0, vTilt: 0,
+          partHits: { head: 0, tie: 0, leftArm: 0, rightArm: 0, leftLeg: 0, rightLeg: 0 },
+          partDamage: { head: 0, tie: 0, leftArm: 0, rightArm: 0, leftLeg: 0, rightLeg: 0 },
+          severed: new Set(),
+          popLabel: null
+        },
+        projectiles: [],
+        particles: [],
+        severedPieces: [],
+        stickies: [],
+        slashes: [],
+        daggers: [
+          { side: -1, offsetX: -68, baseY: -136, x: 0, y: 0, launch: 0, cooldown: 0 },
+          { side: 1, offsetX: 68, baseY: -136, x: 0, y: 0, launch: 0, cooldown: 0 }
+        ],
+        fireTimer: 0,
+        chargePower: 0,
+        katanaTimer: 0,
+        time: 0
+      };
+
+      function groundY() { return Math.round(height * 0.8); }
+      function riflemanPos() { return { x: Math.max(125, Math.min(240, width * 0.2)), y: groundY() }; }
+
+      function resize() {
+        const rect = canvas.parentElement.getBoundingClientRect();
+        width = Math.max(320, Math.floor(rect.width));
+        height = Math.max(240, Math.floor(rect.height));
+        dpr = Math.min(2, window.devicePixelRatio || 1);
+        canvas.width = Math.floor(width * dpr);
+        canvas.height = Math.floor(height * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        const prev = document.createElement('canvas');
+        prev.width = decalCanvas.width; prev.height = decalCanvas.height;
+        prev.getContext('2d').drawImage(decalCanvas, 0, 0);
+        decalCanvas.width = width; decalCanvas.height = height;
+        decalCtx.drawImage(prev, 0, 0);
+
+        state.target.x = Math.min(width - 110, Math.max(width * 0.58, state.target.x || width * 0.68));
+      }
+
+      if (typeof ResizeObserver !== 'undefined') {
+        new ResizeObserver(resize).observe(canvas.parentElement);
+      } else {
+        window.addEventListener('resize', resize);
+      }
+      resize();
+
+      function resetGame() {
+        state.hp = state.maxHp;
+        state.hits = 0;
+        state.combo = 0;
+        state.comboTimer = 0;
+        state.projectiles = [];
+        state.particles = [];
+        state.severedPieces = [];
+        state.stickies = [];
+        state.slashes = [];
+        state.chargePower = 0;
+        state.katanaTimer = 0;
+        state.target.x = Math.round(width * 0.68);
+        state.target.vx = 0;
+        state.target.tilt = 0;
+        state.target.vTilt = 0;
+        state.target.severed.clear();
+        state.target.popLabel = null;
+        for (const k of Object.keys(state.target.partHits)) {
+          state.target.partHits[k] = 0;
+          state.target.partDamage[k] = 0;
+        }
+        banner.style.display = 'none';
+        updateHud();
+      }
+
+      function updateHud() {
+        hpPill.textContent = `❤️ ${Math.max(0, Math.ceil(state.hp))}/${state.maxHp}`;
+        hitsPill.textContent = `Hits: ${state.hits}`;
+        comboPill.textContent = `Combo: ${state.combo}`;
+        aimPill.textContent = `AIM: ${state.focusedPart}`;
+      }
+
+      function getTargetBoxes() {
+        const gy = groundY();
+        const tx = state.target.x;
+        const tilt = state.target.tilt;
+        const baseY = gy - 118;
+        const rot = (lx, ly) => {
+          const c = Math.cos(tilt), s = Math.sin(tilt);
+          return { x: tx + lx * c - ly * s, y: baseY + lx * s + ly * c };
+        };
+        const boxes = [
+          { key: 'head', ...rot(0, -74), r: 22 },
+          { key: 'tie', ...rot(0, -28), r: 14 },
+          { key: 'torso', ...rot(0, -24), r: 30 },
+          { key: 'leftArm', ...rot(-40, -22), r: 18 },
+          { key: 'rightArm', ...rot(40, -22), r: 18 },
+          { key: 'leftLeg', ...rot(-18, 46), r: 20 },
+          { key: 'rightLeg', ...rot(18, 46), r: 20 }
+        ];
+        return boxes.filter(b => b.key === 'torso' || !state.target.severed.has(b.key));
+      }
+
+      function findNearestPart(px, py) {
+        const boxes = getTargetBoxes();
+        let best = boxes[0] || { key: 'torso', x: state.target.x, y: groundY() - 120, r: 30 };
+        let bestDist = Infinity;
+        for (const b of boxes) {
+          const d = Math.hypot(px - b.x, py - b.y);
+          if (d < bestDist) { bestDist = d; best = b; }
+        }
+        return best;
+      }
+
+      function stampBlood(x, count = 7) {
+        const gy = groundY();
+        for (let i = 0; i < count; i++) {
+          const dx = (Math.random() - 0.5) * 90;
+          const r = 2 + Math.random() * 6;
+          decalCtx.fillStyle = i % 2 === 0 ? 'rgba(138, 14, 34, 0.72)' : 'rgba(92, 8, 22, 0.82)';
+          decalCtx.beginPath();
+          decalCtx.ellipse(x + dx, gy + 5 + Math.random() * 14, r * 1.4, r * 0.55, 0, 0, Math.PI * 2);
+          decalCtx.fill();
+        }
+      }
+
+      function spawnBloodParticles(x, y, count = 12, speed = 220) {
+        for (let i = 0; i < count; i++) {
+          const a = Math.random() * Math.PI * 2;
+          const sp = 40 + Math.random() * speed;
+          state.particles.push({
+            x, y,
+            vx: Math.cos(a) * sp,
+            vy: Math.sin(a) * sp - 90,
+            life: 0.45 + Math.random() * 0.45,
+            size: 2 + Math.random() * 3.5,
+            color: i % 3 === 0 ? '#ff3b5c' : '#b8142e'
+          });
+        }
+      }
+
+      function checkFocusDismemberment() {
+        const detachable = ['head', 'tie', 'leftArm', 'rightArm', 'leftLeg', 'rightLeg']
+          .filter(k => !state.target.severed.has(k));
+        if (!detachable.length) return;
+        let topKey = null, topHits = 0;
+        for (const k of detachable) {
+          const h = state.target.partHits[k] || 0;
+          if (h > topHits) { topHits = h; topKey = k; }
+        }
+        const threshold = topKey === 'tie' ? 5 : 8;
+        if (topKey && topHits >= threshold) {
+          const box = getTargetBoxes().find(b => b.key === topKey);
+          state.target.severed.add(topKey);
+          state.target.popLabel = { text: `${topKey.toUpperCase()} OFF!`, timer: 1.1, x: box ? box.x : state.target.x, y: (box ? box.y : groundY() - 150) - 20 };
+          state.severedPieces.push({
+            key: topKey,
+            x: box ? box.x : state.target.x,
+            y: box ? box.y : groundY() - 140,
+            vx: (Math.random() < 0.5 ? -1 : 1) * (140 + Math.random() * 140),
+            vy: -240 - Math.random() * 120,
+            rot: 0,
+            vRot: (Math.random() - 0.5) * 14,
+            settled: false
+          });
+          spawnBloodParticles(box ? box.x : state.target.x, box ? box.y : groundY() - 140, 22, 320);
+          stampBlood(state.target.x, 12);
+          playTone(130, 0.18, 'sawtooth', 0.08);
+        }
+      }
+
+      function hitTarget(partKey, dmg, knockX, isKatana = false) {
+        if (state.hp <= 0) return;
+        const resolved = partKey === 'torso' ? state.focusedPart : partKey;
+        const box = findNearestPart(state.target.x, groundY() - 120);
+        const hitBox = getTargetBoxes().find(b => b.key === resolved) || box;
+
+        state.hp = Math.max(0, state.hp - dmg);
+        state.hits += 1;
+        state.combo += 1;
+        state.comboTimer = 2.2;
+
+        if (resolved !== 'torso' && !state.target.severed.has(resolved)) {
+          state.target.partHits[resolved] = (state.target.partHits[resolved] || 0) + 1;
+          state.target.partDamage[resolved] = (state.target.partDamage[resolved] || 0) + dmg;
+        }
+
+        const damp = isKatana ? 0.55 : 1.0;
+        state.target.vx += knockX * 0.28 * damp;
+        state.target.vTilt += knockX * 0.0022 * damp;
+
+        spawnBloodParticles(hitBox.x, hitBox.y, isKatana ? 16 : 8, 220);
+        stampBlood(state.target.x, 2);
+        checkFocusDismemberment();
+        playTone(isKatana ? 520 : 290, 0.05, 'square', 0.04);
+
+        if (state.hp <= 0) {
+          banner.style.display = 'flex';
+          stampBlood(state.target.x, 24);
+          playTone(95, 0.35, 'sawtooth', 0.09);
+        }
+        updateHud();
+      }
+
+      function fireRifle(aimX, aimY) {
+        const rp = riflemanPos();
+        const ox = rp.x + 26, oy = rp.y - 84;
+        const ang = Math.atan2(aimY - oy, aimX - ox);
+        const speed = 980;
+        state.projectiles.push({
+          kind: 'bullet',
+          x: ox, y: oy,
+          vx: Math.cos(ang) * speed,
+          vy: Math.sin(ang) * speed,
+          dmg: 9,
+          life: 1.3
+        });
+        playTone(680, 0.035, 'triangle', 0.035);
+      }
+
+      function triggerSkill(num) {
+        state.skill = num;
+        document.querySelectorAll('[data-skill]').forEach(btn => {
+          btn.classList.toggle('active', Number(btn.dataset.skill) === num);
+        });
+        const rp = riflemanPos();
+        const targetBox = findNearestPart(state.pointer.x, state.pointer.y);
+
+        if (num === 1) {
+          for (const d of state.daggers) {
+            d.launch = 1;
+            const ang = Math.atan2(targetBox.y - d.y, targetBox.x - d.x);
+            state.projectiles.push({
+              kind: 'knife', x: d.x, y: d.y,
+              vx: Math.cos(ang) * 760, vy: Math.sin(ang) * 760,
+              dmg: 14, part: targetBox.key, life: 1.5
+            });
+          }
+          playTone(920, 0.07, 'sawtooth', 0.045);
+        } else if (num === 2) {
+          const ang = Math.atan2(targetBox.y - (rp.y - 84), targetBox.x - (rp.x + 26));
+          state.projectiles.push({
+            kind: 'charge', x: rp.x + 30, y: rp.y - 84,
+            vx: Math.cos(ang) * 1180, vy: Math.sin(ang) * 1180,
+            dmg: 36, part: targetBox.key, life: 1.5
+          });
+          playTone(240, 0.14, 'sawtooth', 0.06);
+        } else if (num === 3) {
+          const ang = Math.atan2(targetBox.y - (rp.y - 84), targetBox.x - (rp.x + 26));
+          state.projectiles.push({
+            kind: 'sticky', x: rp.x + 30, y: rp.y - 84,
+            vx: Math.cos(ang) * 620, vy: Math.sin(ang) * 620,
+            dmg: 28, part: targetBox.key, life: 1.6
+          });
+          playTone(410, 0.09, 'sine', 0.05);
+        } else if (num === 4) {
+          state.katanaTimer = 0.28;
+          state.slashes.push({ x: state.target.x, y: groundY() - 120, life: 0.25 });
+          hitTarget(targetBox.key, 85, 220, true);
+          playTone(760, 0.12, 'triangle', 0.07);
+        }
+      }
+
+      function setPointer(clientX, clientY) {
+        const rect = canvas.getBoundingClientRect();
+        state.pointer.x = clientX - rect.left;
+        state.pointer.y = clientY - rect.top;
+        state.focusedPart = findNearestPart(state.pointer.x, state.pointer.y).key;
+        aimPill.textContent = `AIM: ${state.focusedPart}`;
+      }
+
+      canvas.addEventListener('pointerdown', e => {
+        state.pointer.down = true;
+        setPointer(e.clientX, e.clientY);
+        fireRifle(state.pointer.x, state.pointer.y);
+        state.fireTimer = 0.14;
+      });
+      canvas.addEventListener('pointermove', e => setPointer(e.clientX, e.clientY));
+      window.addEventListener('pointerup', () => { state.pointer.down = false; });
+
+      window.addEventListener('keydown', e => {
+        if (['1', '2', '3', '4'].includes(e.key)) triggerSkill(Number(e.key));
+        if (e.key.toLowerCase() === 'r') resetGame();
+      });
+      document.querySelectorAll('[data-skill]').forEach(btn => {
+        btn.addEventListener('click', () => triggerSkill(Number(btn.dataset.skill)));
+      });
+      document.getElementById('clearBlood').addEventListener('click', () => {
+        decalCtx.clearRect(0, 0, decalCanvas.width, decalCanvas.height);
+      });
+      soundBtn.addEventListener('click', () => {
+        soundOn = !soundOn;
+        soundBtn.textContent = `Sound: ${soundOn ? 'ON' : 'OFF'}`;
+        try { localStorage.setItem('rv_sound', soundOn ? '1' : '0'); } catch (_) {}
+      });
+      document.getElementById('retryBtn').addEventListener('click', resetGame);
+      document.getElementById('bannerRetry').addEventListener('click', resetGame);
+
+      function step(dt) {
+        state.time += dt;
+        if (state.comboTimer > 0) {
+          state.comboTimer -= dt;
+          if (state.comboTimer <= 0) { state.combo = 0; updateHud(); }
+        }
+
+        if (state.pointer.down && state.hp > 0) {
+          state.fireTimer -= dt;
+          if (state.fireTimer <= 0) {
+            fireRifle(state.pointer.x, state.pointer.y);
+            state.fireTimer = 0.14;
+          }
+        }
+
+        const t = state.target;
+        const anchorX = Math.round(width * 0.68);
+        const springX = (anchorX - t.x) * 18;
+        t.vx = (t.vx + springX * dt) * Math.pow(0.08, dt);
+        t.x = Math.max(width * 0.42, Math.min(width - 80, t.x + t.vx * dt));
+
+        const springTilt = (-t.tilt) * 24;
+        t.vTilt = (t.vTilt + springTilt * dt) * Math.pow(0.06, dt);
+        t.tilt = Math.max(-0.42, Math.min(0.42, t.tilt + t.vTilt * dt));
+
+        if (t.popLabel) {
+          t.popLabel.timer -= dt;
+          t.popLabel.y -= 28 * dt;
+          if (t.popLabel.timer <= 0) t.popLabel = null;
+        }
+
+        const rp = riflemanPos();
+        for (const d of state.daggers) {
+          d.launch = Math.max(0, d.launch - dt * 2.4);
+          const bob = Math.sin(state.time * 4 + d.side) * 5;
+          const targetX = rp.x + d.offsetX + d.side * d.launch * 28;
+          const targetY = rp.y + d.baseY + bob;
+          d.x += (targetX - d.x) * Math.min(1, dt * 14);
+          d.y += (targetY - d.y) * Math.min(1, dt * 14);
+        }
+
+        const boxes = getTargetBoxes();
+        for (let i = state.projectiles.length - 1; i >= 0; i--) {
+          const p = state.projectiles[i];
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          p.life -= dt;
+          let hit = false;
+          for (const b of boxes) {
+            if (Math.hypot(p.x - b.x, p.y - b.y) <= b.r + 8) {
+              if (p.kind === 'sticky') {
+                state.stickies.push({ x: b.x, y: b.y, timer: 0.42, part: b.key, dmg: p.dmg });
+              } else {
+                hitTarget(b.key, p.dmg, p.vx * 0.25, false);
+              }
+              hit = true;
+              break;
+            }
+          }
+          if (hit || p.life <= 0 || p.x < -40 || p.x > width + 40) {
+            state.projectiles.splice(i, 1);
+          }
+        }
+
+        for (let i = state.stickies.length - 1; i >= 0; i--) {
+          const s = state.stickies[i];
+          s.timer -= dt;
+          if (s.timer <= 0) {
+            hitTarget(s.part, s.dmg, 240, false);
+            spawnBloodParticles(s.x, s.y, 18, 280);
+            playTone(110, 0.2, 'sawtooth', 0.08);
+            state.stickies.splice(i, 1);
+          }
+        }
+
+        for (let i = state.particles.length - 1; i >= 0; i--) {
+          const pt = state.particles[i];
+          pt.vy += 680 * dt;
+          pt.x += pt.vx * dt;
+          pt.y += pt.vy * dt;
+          pt.life -= dt;
+          if (pt.life <= 0) state.particles.splice(i, 1);
+        }
+
+        for (let i = state.severedPieces.length - 1; i >= 0; i--) {
+          const sp = state.severedPieces[i];
+          if (!sp.settled) {
+            sp.vy += 760 * dt;
+            sp.x += sp.vx * dt;
+            sp.y += sp.vy * dt;
+            sp.rot += sp.vRot * dt;
+            if (sp.y >= groundY() + 6) {
+              sp.y = groundY() + 6;
+              sp.settled = true;
+              stampBlood(sp.x, 5);
+            }
+          }
+        }
+
+        for (let i = state.slashes.length - 1; i >= 0; i--) {
+          state.slashes[i].life -= dt;
+          if (state.slashes[i].life <= 0) state.slashes.splice(i, 1);
+        }
+      }
+
+      function drawRifleman() {
+        const rp = riflemanPos();
+        const gy = rp.y;
+
+        // Solid, non-flicker jetpack exhaust
+        for (const side of [-1, 1]) {
+          const jx = rp.x - 24 + side * 8;
+          const jy = gy - 72;
+          ctx.fillStyle = '#009dff';
+          ctx.beginPath();
+          ctx.moveTo(jx - 6, jy);
+          ctx.lineTo(jx + 6, jy);
+          ctx.lineTo(jx, jy + 32);
+          ctx.closePath();
+          ctx.fill();
+          ctx.fillStyle = '#7cf3ff';
+          ctx.beginPath();
+          ctx.moveTo(jx - 3, jy);
+          ctx.lineTo(jx + 3, jy);
+          ctx.lineTo(jx, jy + 18);
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        // Legs + joggers + electric blue/cyan sneaker accents
+        for (const side of [-1, 1]) {
+          const lx = rp.x + side * 14;
+          ctx.fillStyle = '#1b2436';
+          ctx.fillRect(lx - 8, gy - 44, 16, 28);
+          ctx.fillStyle = '#20c4ff';
+          ctx.fillRect(lx + side * 5, gy - 44, 3, 28);
+          // Grounded sneaker
+          ctx.fillStyle = '#141c2b';
+          ctx.fillRect(lx - 11, gy - 16, 22, 16);
+          ctx.fillStyle = '#38e8ff';
+          ctx.fillRect(lx - 9, gy - 7, 18, 4);
+        }
+
+        // Jacket + helmet
+        ctx.fillStyle = '#121926';
+        ctx.fillRect(rp.x - 24, gy - 92, 48, 50);
+        ctx.strokeStyle = '#20c4ff';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(rp.x - 24, gy - 92, 48, 50);
+
+        ctx.fillStyle = '#0c1320';
+        ctx.beginPath();
+        ctx.arc(rp.x, gy - 116, 22, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#4ef2ff';
+        ctx.stroke();
+
+        // Laser preview
+        const ox = rp.x + 26, oy = rp.y - 84;
+        const aimPart = findNearestPart(state.pointer.x, state.pointer.y);
+        ctx.strokeStyle = 'rgba(56, 232, 255, 0.35)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(ox, oy);
+        ctx.lineTo(aimPart.x, aimPart.y);
+        ctx.stroke();
+
+        // Rifle
+        const ang = Math.atan2(aimPart.y - oy, aimPart.x - ox);
+        ctx.save();
+        ctx.translate(ox, oy);
+        ctx.rotate(ang);
+        ctx.fillStyle = '#1c2638';
+        ctx.fillRect(-6, -5, 46, 10);
+        ctx.fillStyle = '#20c4ff';
+        ctx.fillRect(10, -4, 18, 3);
+        ctx.restore();
+
+        // Floating daggers
+        for (const d of state.daggers) {
+          ctx.save();
+          ctx.translate(d.x, d.y);
+          ctx.fillStyle = '#6cf4ff';
+          ctx.beginPath();
+          ctx.moveTo(0, -16);
+          ctx.lineTo(6, 6);
+          ctx.lineTo(0, 14);
+          ctx.lineTo(-6, 6);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      function drawTarget() {
+        const t = state.target;
+        const gy = groundY();
+        const baseY = gy - 118;
+
+        ctx.save();
+        ctx.translate(t.x, baseY);
+        ctx.rotate(t.tilt);
+
+        if (!t.severed.has('leftLeg')) {
+          ctx.fillStyle = '#232733';
+          ctx.fillRect(-26, 26, 16, 46);
+        }
+        if (!t.severed.has('rightLeg')) {
+          ctx.fillStyle = '#232733';
+          ctx.fillRect(10, 26, 16, 46);
+        }
+
+        // Suit torso (non-severable core)
+        ctx.fillStyle = '#2b3142';
+        ctx.fillRect(-28, -48, 56, 76);
+
+        if (!t.severed.has('tie')) {
+          ctx.fillStyle = '#d92b4b';
+          ctx.beginPath();
+          ctx.moveTo(-5, -46); ctx.lineTo(5, -46); ctx.lineTo(8, -6); ctx.lineTo(0, 6); ctx.lineTo(-8, -6);
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        if (!t.severed.has('leftArm')) {
+          ctx.fillStyle = '#2b3142';
+          ctx.fillRect(-48, -42, 18, 54);
+        }
+        if (!t.severed.has('rightArm')) {
+          ctx.fillStyle = '#2b3142';
+          ctx.fillRect(30, -42, 18, 54);
+        }
+
+        if (!t.severed.has('head')) {
+          ctx.fillStyle = '#d8b49c';
+          ctx.beginPath();
+          ctx.arc(0, -74, 20, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.restore();
+
+        // World-space aiming reticles
+        const boxes = getTargetBoxes();
+        for (const b of boxes) {
+          const isFocused = b.key === state.focusedPart;
+          ctx.strokeStyle = isFocused ? '#38e8ff' : 'rgba(255, 255, 255, 0.25)';
+          ctx.lineWidth = isFocused ? 2 : 1;
+          ctx.strokeRect(b.x - 10, b.y - 10, 20, 20);
+        }
+
+        if (t.popLabel) {
+          ctx.fillStyle = '#ff6b86';
+          ctx.font = 'bold 14px monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(t.popLabel.text, t.popLabel.x, t.popLabel.y);
+        }
+      }
+
+      function render() {
+        const gy = groundY();
+        ctx.fillStyle = '#0e1420';
+        ctx.fillRect(0, 0, width, height);
+
+        // Floor
+        ctx.fillStyle = '#19202e';
+        ctx.fillRect(0, gy, width, height - gy);
+        ctx.drawImage(decalCanvas, 0, 0);
+
+        drawRifleman();
+        drawTarget();
+
+        for (const sp of state.severedPieces) {
+          ctx.save();
+          ctx.translate(sp.x, sp.y);
+          ctx.rotate(sp.rot);
+          ctx.fillStyle = sp.key === 'tie' ? '#d92b4b' : '#8a2335';
+          ctx.fillRect(-10, -10, 20, 20);
+          ctx.restore();
+        }
+
+        for (const p of state.projectiles) {
+          ctx.fillStyle = p.kind === 'charge' ? '#38e8ff' : p.kind === 'sticky' ? '#ffb838' : '#ffd166';
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.kind === 'charge' ? 7 : 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        for (const s of state.stickies) {
+          ctx.fillStyle = '#ff9f1c';
+          ctx.beginPath();
+          ctx.arc(s.x, s.y, 7 + Math.sin(state.time * 40) * 2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        for (const sl of state.slashes) {
+          ctx.strokeStyle = `rgba(56, 232, 255, ${sl.life * 4})`;
+          ctx.lineWidth = 6;
+          ctx.beginPath();
+          ctx.arc(sl.x, sl.y, 78, -0.9, 0.9);
+          ctx.stroke();
+        }
+
+        for (const pt of state.particles) {
+          ctx.fillStyle = pt.color;
+          ctx.fillRect(pt.x, pt.y, pt.size, pt.size);
+        }
+      }
+
+      let last = performance.now();
+      function loop(now) {
+        try {
+          const dt = Math.min(0.05, (now - last) / 1000);
+          last = now;
+          step(dt);
+          render();
+        } catch (err) {
+          console.error(err);
+        }
+        requestAnimationFrame(loop);
+      }
+      updateHud();
+      requestAnimationFrame(loop);
+    })();
+  </script>
+</body>
+</html>
